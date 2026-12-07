@@ -1,0 +1,1772 @@
+#include <Arduino.h>
+#include <limits.h>
+#include <stdlib.h>
+
+#include "network_config.h"
+#include "network_interface.h"
+
+namespace {
+
+constexpr uint8_t MOTOR_COUNT = 4;
+constexpr uint8_t PIN_NOT_ASSIGNED = 255;
+
+struct MotorPins {
+  uint8_t sel0;
+  uint8_t ina;
+  uint8_t inb;
+  uint8_t pwm;
+  uint8_t currentSense;
+  uint8_t hallSignal1;
+  uint8_t hallSignal2;
+  uint8_t limitSwitch;
+};
+
+constexpr MotorPins MOTOR_PINS[MOTOR_COUNT] = {
+    {0, 1, 2, 3, A7, 33, 34, 32},
+    {5, 6, 7, 8, A5, 35, 36, 31},
+    {9, 10, 11, 12, A3, 37, 38, 30},
+    {25, 26, 27, 28, A0, 39, 40, 29},
+};
+
+// ============================================================================
+// TUNABLE SETTINGS - adjust these for the real assembly
+// ============================================================================
+// Travel targets (inches from home, measured by hall counts)
+constexpr float LOCK_PIN_EXTEND_INCHES = 2.0f; // lock pins (motors 1,3) extend this far into the holes
+constexpr float PRELOAD_EXTEND_INCHES = 2.0f;  // preload actuators (motors 2,4) extend this far, or until stall
+constexpr float ACTUATOR_STROKE_INCHES = 6.0f; // full mechanical stroke (manual extend limit)
+
+// Speed
+constexpr float PRELOAD_SPEED_FRACTION = 0.5f;  // preload actuators run at this fraction of the lock pin duty (sequence moves)
+
+// Fault checks
+constexpr float LOCK_PIN_TARGET_TOLERANCE_INCHES = 0.1f;  // lock pin stalling further short than this faults
+constexpr float PRELOAD_MIN_TRAVEL_INCHES = 0.05f;        // preload actuator moving less than this faults
+constexpr float PRELOAD_RETRACTED_TOLERANCE_INCHES = 0.1f; // preload counts as retracted within this of home (gates retracting the lock pins)
+
+// Timeouts
+constexpr uint32_t EXTEND_STALL_TIMEOUT_MS = 3000;    // extend stops after this long with no hall pulses
+constexpr uint32_t RETRACT_NO_PULSE_TIMEOUT_MS = 3000;  // retract stops after this long with no hall pulses
+constexpr uint32_t SEQUENCE_STEP_TIMEOUT_MS = 60000;    // max time for one sequence step
+
+// Hall calibration
+// Measured: a 6 in stroke read 12.2 in at 1266 steps/in, so ~2574 steps/in. Refine
+// by zeroing at full retract, running a full stroke and dividing hall_count by travel.
+constexpr float HALL_STEPS_PER_INCH = 2574.0f;
+// Flip to -1 for a motor whose count goes negative while extending (A/B swapped).
+constexpr int8_t HALL_COUNT_SIGN[MOTOR_COUNT] = {-1, -1, -1, -1};
+// ============================================================================
+
+constexpr uint16_t ADC_MAX = 4095;
+constexpr float ADC_REF_V = 3.3f;
+
+// VNH7070AS current sensing
+constexpr float CS_RESISTOR_OHMS = 1000.0f;
+constexpr float CS_SENSE_RATIO = 1900.0f;
+
+// ADC sample averaging
+constexpr uint8_t CS_SAMPLE_COUNT = 8;
+
+constexpr uint32_t DEBUG_EVERY_MS = 1000;
+
+enum class MotionState : uint8_t {
+  Stop = 0,
+  Extend,
+  Retract,
+  Hold,
+};
+
+enum class HallDirection : uint8_t {
+  Unknown = 0,
+  Extend,
+  Retract,
+};
+
+struct Motor {
+  explicit Motor(MotorPins configuredPins) : pins(configuredPins) {}
+
+  MotorPins pins;
+  MotionState state = MotionState::Stop;
+  uint8_t pwmDuty = 150;
+  float speedScale = 1.0f;  // temporary duty multiplier set by a sequence step; cleared on stop
+  bool sel0 = false;
+  volatile uint8_t lastHallState = 0;
+  volatile int32_t hallSteps = 0;
+  volatile uint32_t hallTransitionCount = 0;
+  volatile uint32_t hallErrorCount = 0;
+  HallDirection hallDirection = HallDirection::Unknown;
+  int32_t hallPulseCount = 0;
+  float positionInches = 0.0f;
+  int32_t lastReportedPulseCount = INT32_MIN;
+  uint32_t lastPulseMotionMs = 0;
+  int32_t lastServicedSteps = 0;
+  int32_t againstSteps = 0;
+  bool positionKnown = false;
+  bool hasTarget = false;
+  float targetInches = 0.0f;
+  bool limitMismatchWarned = false;
+
+  uint32_t csSampleSum = 0;
+  uint16_t csSampleCount = 0;
+  uint32_t csLastSampleUs = 0;
+
+  float csAverageVolts = 0.0f;
+  uint16_t csAverageRaw = 0;
+  uint16_t csPeakRaw = 0;
+  bool wasMoving = false;
+  uint32_t moveStartMs = 0;
+};
+
+Motor g_motors[MOTOR_COUNT] = {
+    Motor(MOTOR_PINS[0]),
+    Motor(MOTOR_PINS[1]),
+    Motor(MOTOR_PINS[2]),
+    Motor(MOTOR_PINS[3]),
+};
+
+uint32_t g_streamEveryMs = 1000;
+uint32_t g_lastStreamMs = 0;
+uint32_t g_lastDebugMs = 0;
+bool g_debugTelemetry = false;
+NetworkInterface g_network;
+String g_networkLines[NetworkInterface::CLIENT_COUNT];
+bool g_clientWelcomed[NetworkInterface::CLIENT_COUNT] = {};
+
+bool motorIsConfigured(const Motor &motor) {
+  return motor.pins.sel0 != PIN_NOT_ASSIGNED &&
+         motor.pins.ina != PIN_NOT_ASSIGNED &&
+         motor.pins.inb != PIN_NOT_ASSIGNED &&
+         motor.pins.pwm != PIN_NOT_ASSIGNED &&
+         motor.pins.currentSense != PIN_NOT_ASSIGNED &&
+         motor.pins.hallSignal1 != PIN_NOT_ASSIGNED &&
+         motor.pins.hallSignal2 != PIN_NOT_ASSIGNED &&
+         motor.pins.limitSwitch != PIN_NOT_ASSIGNED;
+}
+
+const char *stateToText(MotionState state) {
+  switch (state) {
+    case MotionState::Extend:
+      return "EXTEND";
+    case MotionState::Retract:
+      return "RETRACT";
+    case MotionState::Hold:
+      return "HOLD";
+    default:
+      return "STOP";
+  }
+}
+
+const char *hallDirectionToText(HallDirection dir) {
+  switch (dir) {
+    case HallDirection::Extend:
+      return "EXTEND";
+    case HallDirection::Retract:
+      return "RETRACT";
+    default:
+      return "NOT MOVING";
+  }
+}
+
+float stepsToInches(int32_t steps) {
+  return static_cast<float>(steps) / HALL_STEPS_PER_INCH;
+}
+
+int8_t decodeHallStepDelta(uint8_t previousState, uint8_t currentState);
+void printDebug(uint8_t motorIndex, const char *tag);
+
+void refreshPositionFromHall(Motor &motor) {
+  // Deliberately unclamped so a reversed A/B wiring shows up as negative travel.
+  motor.positionInches = stepsToInches(motor.hallPulseCount);
+}
+
+void setHallCount(Motor &motor, int32_t steps) {
+  noInterrupts();
+  motor.hallSteps = steps;
+  motor.hallTransitionCount = 0;
+  motor.hallErrorCount = 0;
+  interrupts();
+  motor.lastServicedSteps = steps;
+  motor.hallPulseCount = steps;
+  motor.positionKnown = true;
+  refreshPositionFromHall(motor);
+}
+
+void zeroHallCount(Motor &motor) {
+  setHallCount(motor, 0);
+}
+
+// Normally-closed switch wired to 3.3 V: closed (HIGH) only when fully retracted,
+// which also enables the separate coarse-move drive. Opens as soon as it extends,
+// and a broken wire (pulled low) safely reads as "not retracted".
+constexpr uint8_t LIMIT_ACTIVE_LEVEL = HIGH;
+constexpr float EXTEND_MAX_INCHES = ACTUATOR_STROKE_INCHES;
+constexpr float LIMIT_REFERENCE_WINDOW_INCHES = 0.25f;
+constexpr float POSITION_MOVE_DEADBAND_INCHES = 0.01f;
+
+// Engineering override: ignores the retract limit switch and the extend travel
+// limit for manual moves. Stall detection still stops the motor.
+bool g_limitsBypassed = false;
+
+// Stall homing retracts every motor ignoring the limit switches, until each one
+// stops producing hall pulses.
+bool g_homingToStop = false;
+
+// Disengage retracts keep going past the limit switch until hall pulses stop.
+bool g_retractPastLimit = false;
+
+bool limitsIgnored() { return g_limitsBypassed || g_homingToStop || g_retractPastLimit; }
+
+bool limitActive(const Motor &motor) {
+  return digitalRead(motor.pins.limitSwitch) == LIMIT_ACTIVE_LEVEL;
+}
+
+// Hall data is incremental, so absolute position only comes from a reference:
+// the retract limit switch is the physical zero.
+void referenceAtRetractLimit(Motor &motor) {
+  if (!motor.positionKnown || motor.hallPulseCount != 0) {
+    setHallCount(motor, 0);
+    motor.lastReportedPulseCount = INT32_MIN;
+  }
+}
+
+uint8_t encodeHallState(bool signal1, bool signal2) {
+  return static_cast<uint8_t>((signal1 ? 0x01 : 0x00) | (signal2 ? 0x02 : 0x00));
+}
+
+// No time-based debounce: the quadrature decoder rejects invalid transitions
+// itself, and jitter at a rest position cancels out because counting is signed.
+void onHallChange(uint8_t motorIndex, uint8_t signal1, uint8_t signal2) {
+  Motor &motor = g_motors[motorIndex];
+
+  const uint8_t hallState = static_cast<uint8_t>(signal1 | (signal2 << 1));
+  if (hallState == motor.lastHallState) {
+    return;
+  }
+
+  const int8_t stepDelta = decodeHallStepDelta(motor.lastHallState, hallState);
+  motor.lastHallState = hallState;
+  if (stepDelta == 0) {
+    ++motor.hallErrorCount;  // skipped a state: interrupts too slow or signal noise
+    return;
+  }
+
+  motor.hallSteps += stepDelta * HALL_COUNT_SIGN[motorIndex];
+  ++motor.hallTransitionCount;
+}
+
+// Compile-time pins let digitalReadFast collapse to a single register read.
+template <uint8_t N>
+void hallIsr() {
+  onHallChange(N, digitalReadFast(MOTOR_PINS[N].hallSignal1) ? 1 : 0,
+               digitalReadFast(MOTOR_PINS[N].hallSignal2) ? 1 : 0);
+}
+
+void onHallChange0() { hallIsr<0>(); }
+void onHallChange1() { hallIsr<1>(); }
+void onHallChange2() { hallIsr<2>(); }
+void onHallChange3() { hallIsr<3>(); }
+
+void setMotorOutputsToStop(Motor &motor) {
+  motor.speedScale = 1.0f;
+  digitalWrite(motor.pins.ina, LOW);
+  digitalWrite(motor.pins.inb, LOW);
+  motor.sel0 = false;
+  digitalWrite(motor.pins.sel0, LOW);
+  analogWrite(motor.pins.pwm, 0);
+}
+
+bool applyMotionOutputs(uint8_t motorIndex) {
+    Motor &motor = g_motors[motorIndex];
+    const uint8_t duty = static_cast<uint8_t>(motor.pwmDuty * motor.speedScale);
+
+    if (!motorIsConfigured(motor)) {
+        return false;
+    }
+
+    switch (motor.state) {
+
+        case MotionState::Extend:
+            motor.sel0 = true;
+            digitalWrite(motor.pins.sel0, HIGH);
+
+            analogWrite(motor.pins.pwm, duty);
+
+            digitalWrite(motor.pins.ina, HIGH);
+            digitalWrite(motor.pins.inb, LOW);
+            break;
+
+        case MotionState::Retract:
+            if (limitActive(motor) && !limitsIgnored()) {
+                motor.state = MotionState::Stop;
+                motor.hallDirection = HallDirection::Unknown;
+                setMotorOutputsToStop(motor);
+                return false;
+            }
+
+            motor.sel0 = false;
+            digitalWrite(motor.pins.sel0, LOW);
+
+            analogWrite(motor.pins.pwm, duty);
+
+            digitalWrite(motor.pins.ina, LOW);
+            digitalWrite(motor.pins.inb, HIGH);
+            break;
+
+        case MotionState::Hold:
+            motor.sel0 = false;
+            digitalWrite(motor.pins.sel0, LOW);
+
+            analogWrite(motor.pins.pwm, motor.pwmDuty);
+
+            digitalWrite(motor.pins.ina, HIGH);
+            digitalWrite(motor.pins.inb, HIGH);
+            break;
+
+        case MotionState::Stop:
+        default:
+            setMotorOutputsToStop(motor);
+            break;
+    }
+
+    return true;
+}
+
+// One line that separates "the driver never drove" (peak current ~0, pins as
+// commanded) from "it drove and the motor/hall stopped" (peak current high).
+void reportStall(uint8_t motorIndex, const char *kind, uint32_t now) {
+  const Motor &motor = g_motors[motorIndex];
+  char line[240];
+  snprintf(line, sizeof(line),
+           "STALL,motor=%u,kind=%s,moved_ms=%lu,steps=%ld,errs=%lu,sig=%u,cs_now=%u,cs_peak=%u,"
+           "pwm=%u,ina=%d,inb=%d,sel0=%d,inches=%.3f",
+           motorIndex + 1, kind, static_cast<unsigned long>(now - motor.moveStartMs),
+           static_cast<long>(motor.hallPulseCount), static_cast<unsigned long>(motor.hallErrorCount),
+           motor.lastHallState, motor.csAverageRaw, motor.csPeakRaw, motor.pwmDuty,
+           digitalRead(motor.pins.ina), digitalRead(motor.pins.inb),
+           digitalRead(motor.pins.sel0), motor.positionInches);
+  g_network.println(line);
+  Serial.println(line);
+}
+
+void stopMotion(uint8_t motorIndex, const char *reason) {
+  Motor &motor = g_motors[motorIndex];
+  motor.hasTarget = false;
+  if (motor.state == MotionState::Stop) {
+    return;
+  }
+
+  motor.state = MotionState::Stop;
+  motor.hallDirection = HallDirection::Unknown;
+  applyMotionOutputs(motorIndex);
+  g_network.print("OK,STOP,motor=");
+  g_network.print(motorIndex + 1);
+  g_network.print(',');
+  g_network.println(reason);
+  printDebug(motorIndex, reason);
+}
+
+int8_t decodeHallStepDelta(uint8_t previousState, uint8_t currentState) {
+  switch ((previousState << 2) | currentState) {
+    case 0b0001:
+    case 0b0111:
+    case 0b1110:
+    case 0b1000:
+      return 1;
+    case 0b0100:
+    case 0b1101:
+    case 0b1011:
+    case 0b0010:
+      return -1;
+    default:
+      return 0;
+  }
+}
+
+bool publishPositionReport(uint8_t motorIndex, const char *source) {
+  Motor &motor = g_motors[motorIndex];
+  if (motor.hallPulseCount == motor.lastReportedPulseCount) {
+    return false;
+  }
+
+  motor.lastReportedPulseCount = motor.hallPulseCount;
+  g_network.print(source);
+  g_network.print(",dir=");
+  g_network.print(hallDirectionToText(motor.hallDirection));
+  if (g_debugTelemetry) {
+    const bool signal1 = (motor.lastHallState & 0x01) != 0;
+    const bool signal2 = (motor.lastHallState & 0x02) != 0;
+    g_network.print(",sig1=");
+    g_network.print(signal1 ? 1 : 0);
+    g_network.print(",sig2=");
+    g_network.print(signal2 ? 1 : 0);
+    g_network.print(",hall_count=");
+    g_network.print(motor.hallPulseCount);
+    g_network.print(",hall_edges=");
+    g_network.print(motor.hallTransitionCount);
+    g_network.print(",hall_errors=");
+    g_network.print(motor.hallErrorCount);
+  }
+  g_network.print(",ref=");
+  g_network.print(motor.positionKnown ? 1 : 0);
+  g_network.print(",inches=");
+  g_network.print(motor.positionInches, 4);
+  g_network.print(",motor=");
+  g_network.println(motorIndex + 1);
+  return true;
+}
+
+bool serviceHallSensorUpdates(uint8_t motorIndex) {
+  Motor &motor = g_motors[motorIndex];
+
+  noInterrupts();
+  const int32_t steps = motor.hallSteps;
+  interrupts();
+
+  const int32_t delta = steps - motor.lastServicedSteps;
+  if (delta == 0) {
+    return false;
+  }
+  motor.lastServicedSteps = steps;
+
+  // Direction comes from the decoded quadrature, not the commanded state, so
+  // coasting after a stop and back-driving are tracked correctly.
+  motor.hallDirection = delta > 0 ? HallDirection::Extend : HallDirection::Retract;
+  motor.hallPulseCount = steps;
+  motor.lastPulseMotionMs = millis();
+  refreshPositionFromHall(motor);
+
+  // Moving against the commanded direction means this motor's A/B are swapped.
+  const bool against = (motor.state == MotionState::Extend && delta < 0) ||
+                       (motor.state == MotionState::Retract && delta > 0);
+  motor.againstSteps = against ? motor.againstSteps + abs(delta) : 0;
+  if (motor.againstSteps == 200) {
+    g_network.print("WARN,HALL_DIRECTION_INVERTED,motor=");
+    g_network.println(motorIndex + 1);
+  }
+  return true;
+}
+
+struct CurrentSenseReading {
+    uint16_t raw;
+    float volts;
+    float currentA;
+    bool valid;
+};
+
+
+float senseVoltageToMotorCurrent(float volts) {
+    constexpr float R_SENSE = 1000.0f;
+
+    // Datasheet typical calibration points
+    constexpr float I_LOW = 0.2f;
+    constexpr float K_LOW = 1900.0f;
+
+    constexpr float I_HIGH = 3.5f;
+    constexpr float K_HIGH = 1540.0f;
+
+    // Convert ADC voltage to CS output current
+    const float senseCurrent = volts / R_SENSE;
+
+    const float senseLow = I_LOW / K_LOW;
+    const float senseHigh = I_HIGH / K_HIGH;
+
+    if (senseCurrent <= 0.0f) {
+        return 0.0f;
+    }
+
+    // Low-current approximation
+    if (senseCurrent <= senseLow) {
+        return senseCurrent * K_LOW;
+    }
+
+    // Interpolate between datasheet points
+    if (senseCurrent < senseHigh) {
+        const float fraction =
+            (senseCurrent - senseLow) /
+            (senseHigh - senseLow);
+
+        return I_LOW +
+            fraction * (I_HIGH - I_LOW);
+    }
+
+    // Higher-current approximation
+    return senseCurrent * K_HIGH;
+}
+
+
+void serviceCurrentSense(Motor &motor) {
+    const uint32_t nowUs = micros();
+
+    // Sample at approximately 1 kHz
+    if ((uint32_t)(nowUs - motor.csLastSampleUs) < 1000U) {
+        return;
+    }
+
+    motor.csLastSampleUs = nowUs;
+
+    const uint16_t raw =
+        analogRead(motor.pins.currentSense);
+
+    motor.csSampleSum += raw;
+    ++motor.csSampleCount;
+
+    // Calculate an average every 100 samples
+    if (motor.csSampleCount >= 100) {
+        const float averageRaw =
+            static_cast<float>(motor.csSampleSum) /
+            motor.csSampleCount;
+
+        motor.csAverageRaw =
+            static_cast<uint16_t>(averageRaw + 0.5f);
+
+        motor.csAverageVolts =
+            averageRaw * ADC_REF_V / ADC_MAX;
+
+        motor.csSampleSum = 0;
+        motor.csSampleCount = 0;
+    }
+}
+
+CurrentSenseReading readMotorCurrent(const Motor &motor) {
+    CurrentSenseReading reading = {};
+
+    reading.raw = motor.csAverageRaw;
+    reading.volts = motor.csAverageVolts;
+
+    reading.valid =
+        motor.state == MotionState::Extend ||
+        motor.state == MotionState::Retract;
+
+    if (reading.valid) {
+        reading.currentA =
+            senseVoltageToMotorCurrent(reading.volts);
+    }
+
+    return reading;
+}
+
+void printStatus(uint8_t motorIndex) {
+    Motor &motor = g_motors[motorIndex];
+
+    if (!motorIsConfigured(motor)) {
+        return;
+    }
+
+    const CurrentSenseReading cs = readMotorCurrent(motor);
+
+    g_network.print("CS,");
+
+    if (g_debugTelemetry) {
+        g_network.print(cs.raw);
+    } else {
+        g_network.print("na");
+    }
+
+    g_network.print(',');
+
+    if (cs.valid) {
+        g_network.print(cs.currentA, 4);
+    } else {
+        g_network.print("na");
+    }
+
+    g_network.print(',');
+    g_network.print(stateToText(motor.state));
+
+    g_network.print(',');
+    g_network.print(motor.pwmDuty);
+
+    g_network.print(',');
+    g_network.print(motor.sel0 ? 1 : 0);
+
+    if (g_debugTelemetry) {
+        const bool signal1 =
+            (motor.lastHallState & 0x01) != 0;
+
+        const bool signal2 =
+            (motor.lastHallState & 0x02) != 0;
+
+        g_network.print(",hall1=");
+        g_network.print(signal1 ? 1 : 0);
+
+        g_network.print(",hall2=");
+        g_network.print(signal2 ? 1 : 0);
+
+        g_network.print(",hall_count=");
+        g_network.print(motor.hallPulseCount);
+
+        g_network.print(",hall_edges=");
+        g_network.print(motor.hallTransitionCount);
+
+        g_network.print(",hall_errors=");
+        g_network.print(motor.hallErrorCount);
+    }
+
+    g_network.print(",dir=");
+    g_network.print(hallDirectionToText(motor.hallDirection));
+
+    g_network.print(",ref=");
+    g_network.print(motor.positionKnown ? 1 : 0);
+
+    g_network.print(",retracted=");
+    g_network.print(limitActive(motor) ? 1 : 0);
+
+    g_network.print(",inches=");
+    g_network.print(motor.positionInches, 4);
+
+    g_network.print(",motor=");
+    g_network.println(motorIndex + 1);
+}
+
+void printDebug(uint8_t motorIndex, const char *tag) {
+    if (!g_debugTelemetry) {
+        return;
+    }
+
+    Motor &motor = g_motors[motorIndex];
+
+    if (!motorIsConfigured(motor)) {
+        return;
+    }
+
+    const CurrentSenseReading cs = readMotorCurrent(motor);
+
+    const bool signal1 =
+        (motor.lastHallState & 0x01) != 0;
+
+    const bool signal2 =
+        (motor.lastHallState & 0x02) != 0;
+
+    g_network.print("DBG,");
+    g_network.print(tag);
+
+    g_network.print(",motor=");
+    g_network.print(motorIndex + 1);
+
+    g_network.print(",state=");
+    g_network.print(stateToText(motor.state));
+
+    g_network.print(",pwm=");
+    g_network.print(motor.pwmDuty);
+
+    g_network.print(",sel0=");
+    g_network.print(motor.sel0 ? 1 : 0);
+
+    g_network.print(",cs_raw=");
+    g_network.print(cs.raw);
+
+    g_network.print(",cs_v=");
+    g_network.print(cs.volts, 4);
+
+    g_network.print(",current_a=");
+
+    if (cs.valid) {
+        g_network.print(cs.currentA, 4);
+    } else {
+        g_network.print("na");
+    }
+
+    g_network.print(",hall1=");
+    g_network.print(signal1 ? 1 : 0);
+
+    g_network.print(",hall2=");
+    g_network.print(signal2 ? 1 : 0);
+
+    g_network.print(",dir=");
+    g_network.print(hallDirectionToText(motor.hallDirection));
+
+    g_network.print(",hall_count=");
+    g_network.print(motor.hallPulseCount);
+
+    g_network.print(",hall_edges=");
+    g_network.print(motor.hallTransitionCount);
+
+    g_network.print(",hall_errors=");
+    g_network.print(motor.hallErrorCount);
+
+    g_network.print(",inches=");
+    g_network.println(motor.positionInches, 4);
+}
+
+bool parseLongToken(const String &token, long &value) {
+  if (token.length() == 0) {
+    return false;
+  }
+  const char *start = token.c_str();
+  char *end = nullptr;
+  value = strtol(start, &end, 10);
+  return end != start && *end == '\0';
+}
+
+uint8_t parseArguments(const String &line, long *arguments, uint8_t maxArguments, bool &valid) {
+  uint8_t count = 0;
+  valid = true;
+  int position = 1;
+
+  while (position < static_cast<int>(line.length())) {
+    while (position < static_cast<int>(line.length()) && line[position] == ' ') {
+      ++position;
+    }
+    if (position >= static_cast<int>(line.length())) {
+      break;
+    }
+
+    const int tokenStart = position;
+    while (position < static_cast<int>(line.length()) && line[position] != ' ') {
+      ++position;
+    }
+    if (count >= maxArguments ||
+        !parseLongToken(line.substring(tokenStart, position), arguments[count])) {
+      valid = false;
+      return count;
+    }
+    ++count;
+  }
+  return count;
+}
+
+void printHelp() {
+  g_network.println("Sequence: A -> deploy lock pins (motors 1+3 extend to the hard stops -> PINNED; needs homing after reset)");
+  g_network.println("          K -> preload locks (preload actuators, motors 2+4, push up the ramp until stall or target; only when PINNED)");
+  g_network.println("          U -> disengage locks (preload actuators 2+4 retract, then lock pins 1+3; must hit limits)");
+  g_network.println("          N -> retract preload only (motors 2+4); Y -> retract lock pins only (motors 1+3; not while LOCKED)");
+  g_network.println("          M -> retract all: all motors retract ignoring limits until hall pulses stop (positions unchanged)");
+  g_network.println("          W -> set home: declare the assembly home; all positions = 0 and valid");
+  g_network.println("          Q -> sequence status; any E/R/X/B command cancels the sequence");
+  g_network.println("Manual commands (motor IDs are 1..4; omitting the ID targets all configured motors):");
+  g_network.println("  E [motor]           -> extend");
+  g_network.println("  R [motor]           -> retract");
+  g_network.println("  X [motor]           -> stop (INA=0, INB=0)");
+  g_network.println("  G <motor> <inches>  -> go to absolute position (needs valid position)");
+  g_network.println("  J <motor> <inches>  -> jog relative, + extend / - retract (needs valid position)");
+  g_network.println("  B [motor]           -> hold brake (INA=1, INB=1)");
+  g_network.println("  P <0-255> [motor]   -> set PWM duty");
+  g_network.println("  S <0|1> [motor]     -> set SEL0");
+  g_network.println("  D <0|1>             -> debug telemetry off/on");
+  g_network.println("  T <ms>              -> telemetry period (0 disables stream)");
+  g_network.println("  Z [motor]           -> set position to zero");
+  g_network.println("  ? [motor]           -> print status");
+  g_network.println("  O <0|1>             -> bypass limits for manual moves (engineering; stall still stops)");
+  g_network.println("  H                   -> print this help");
+  g_network.println("Examples: E 2 extends motor 2; P 180 2 sets motor 2 PWM; X stops all motors.");
+  g_network.println("Auto: Extend stops at that motor's limit; Retract stops when its hall pulses stop.");
+  g_network.println("Telemetry CSV lines include motor=<1..4>.");
+  g_network.println("Motors 2-4 have unassigned pin placeholders and remain disabled until configured.");
+  g_network.print("Raw TCP server (one command per line): ");
+  g_network.print(g_network.localIP());
+  g_network.print(':');
+  g_network.println(NetworkConfig::TCP_PORT);
+}
+
+bool resolveTarget(uint8_t motorIndex, bool allMotors, uint8_t &first, uint8_t &last) {
+  if (allMotors) {
+    first = 0;
+    last = MOTOR_COUNT;
+    return true;
+  }
+  if (motorIndex >= MOTOR_COUNT) {
+    g_network.println("ERR,MOTOR ID must be 1..4");
+    return false;
+  }
+  first = motorIndex;
+  last = static_cast<uint8_t>(motorIndex + 1);
+  return true;
+}
+
+bool prepareTarget(uint8_t motorIndex) {
+  if (!motorIsConfigured(g_motors[motorIndex])) {
+    g_network.print("ERR,MOTOR_NOT_CONFIGURED,");
+    g_network.println(motorIndex + 1);
+    return false;
+  }
+  return true;
+}
+
+void zeroPosition(uint8_t motorIndex) {
+    Motor &motor = g_motors[motorIndex];
+
+    zeroHallCount(motor);
+    motor.lastReportedPulseCount = INT32_MIN;
+
+    motor.hallDirection = HallDirection::Unknown;
+
+    g_network.print("OK,ZERO_SET,motor=");
+    g_network.println(motorIndex + 1);
+
+    printDebug(motorIndex, "zero_set");
+}
+
+// Naming: "lock pins" = motors 1,3 (DEPLOY_MOTORS); "preload actuators" = motors 2,4
+// (ADJUST_MOTORS), which push up a ramp to hold the lock pin against its hard stop.
+// Lock sequence: lock pins extend LOCK_PIN_EXTEND_INCHES (PINNED), then on a separate
+// command the preload actuators push up the ramp until stall or PRELOAD_EXTEND_INCHES
+// (LOCKED). Disengage retracts the preload actuators first, then the lock pins; both
+// must reach their limits.
+enum class Sequence : uint8_t {
+  Idle = 0,
+  Unknown,
+  LockDeploy,
+  Pinned,
+  LockAdjust,
+  Locked,
+  UnlockAdjust,
+  UnlockDeploy,
+  HomeToStop,
+  Fault,
+};
+
+constexpr uint8_t SIDE_COUNT = 2;  // north, south
+constexpr uint8_t ADJUST_MOTORS[SIDE_COUNT] = {1, 3};  // motors 2 (N), 4 (S)
+constexpr uint8_t DEPLOY_MOTORS[SIDE_COUNT] = {0, 2};  // motors 1 (N), 3 (S)
+
+Sequence g_sequence = Sequence::Unknown;  // unknown until a sequence completes after boot
+uint32_t g_sequenceStepStartMs = 0;
+
+const char *sequenceToText(Sequence seq) {
+  switch (seq) {
+    case Sequence::LockAdjust:
+      return "PRELOADING";
+    case Sequence::LockDeploy:
+      return "DEPLOYING_PINS";
+    case Sequence::Pinned:
+      return "PINNED";
+    case Sequence::Locked:
+      return "LOCKED";
+    case Sequence::UnlockDeploy:
+      return "RETRACTING_PINS";
+    case Sequence::UnlockAdjust:
+      return "RELEASING_PRELOAD";
+    case Sequence::HomeToStop:
+      return "HOMING";
+    case Sequence::Fault:
+      return "FAULT";
+    case Sequence::Unknown:
+      return "UNKNOWN";
+    default:
+      return "IDLE";
+  }
+}
+
+bool sequenceActive() {
+  return g_sequence == Sequence::LockAdjust || g_sequence == Sequence::LockDeploy ||
+         g_sequence == Sequence::UnlockDeploy || g_sequence == Sequence::UnlockAdjust ||
+         g_sequence == Sequence::HomeToStop;
+}
+
+void reportSequence() {
+  g_network.print("SEQ,");
+  g_network.println(sequenceToText(g_sequence));
+}
+
+float g_phaseStartInches[MOTOR_COUNT] = {};
+
+bool unlockSequenceActive() {
+  return g_sequence == Sequence::UnlockDeploy || g_sequence == Sequence::UnlockAdjust;
+}
+
+// Position follows hall feedback during a disengage (it may go negative); it is
+// only re-zeroed once the phase has ended at the limit switch.
+void finishUnlockPhase(const uint8_t *group) {
+  for (uint8_t s = 0; s < SIDE_COUNT; ++s) {
+    Motor &motor = g_motors[group[s]];
+    g_network.print("INFO,DISENGAGE_RESULT,motor=");
+    g_network.print(group[s] + 1);
+    g_network.print(",moved_inches=");
+    g_network.print(g_phaseStartInches[group[s]] - motor.positionInches, 4);
+    g_network.print(",start_inches=");
+    g_network.print(g_phaseStartInches[group[s]], 4);
+    g_network.print(",end_inches=");
+    g_network.println(motor.positionInches, 4);
+    setHallCount(motor, 0);
+    motor.lastReportedPulseCount = INT32_MIN;
+  }
+}
+
+void startGroup(const uint8_t *group, MotionState state) {
+  for (uint8_t s = 0; s < SIDE_COUNT; ++s) {
+    Motor &motor = g_motors[group[s]];
+    g_phaseStartInches[group[s]] = motor.positionInches;
+    motor.speedScale = (group == ADJUST_MOTORS) ? PRELOAD_SPEED_FRACTION : 1.0f;
+    motor.state = state;
+    motor.hallDirection = state == MotionState::Extend ? HallDirection::Extend : HallDirection::Retract;
+    motor.lastPulseMotionMs = millis();
+    g_network.print("INFO,START,motor=");
+    g_network.print(group[s] + 1);
+    g_network.print(",limit=");
+    g_network.println(limitActive(motor) ? 1 : 0);
+    // A retract already at its limit stops itself inside applyMotionOutputs.
+    applyMotionOutputs(group[s]);
+  }
+  g_sequenceStepStartMs = millis();
+}
+
+bool groupStopped(const uint8_t *group) {
+  for (uint8_t s = 0; s < SIDE_COUNT; ++s) {
+    if (g_motors[group[s]].state != MotionState::Stop) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void enterSequence(Sequence next) {
+  g_sequence = next;
+  g_retractPastLimit = next == Sequence::UnlockAdjust || next == Sequence::UnlockDeploy;
+  switch (next) {
+    case Sequence::LockAdjust:
+      startGroup(ADJUST_MOTORS, MotionState::Extend);
+      break;
+    case Sequence::LockDeploy:
+      startGroup(DEPLOY_MOTORS, MotionState::Extend);
+      break;
+    case Sequence::UnlockDeploy:
+      startGroup(DEPLOY_MOTORS, MotionState::Retract);
+      break;
+    case Sequence::UnlockAdjust:
+      startGroup(ADJUST_MOTORS, MotionState::Retract);
+      break;
+    case Sequence::HomeToStop:
+      g_homingToStop = true;
+      startGroup(DEPLOY_MOTORS, MotionState::Retract);
+      startGroup(ADJUST_MOTORS, MotionState::Retract);
+      break;
+    default:
+      break;
+  }
+  reportSequence();
+}
+
+void stopAllMotors(const char *reason) {
+  for (uint8_t i = 0; i < MOTOR_COUNT; ++i) {
+    stopMotion(i, reason);
+  }
+}
+
+bool allPositionsKnown() {
+  for (uint8_t i = 0; i < MOTOR_COUNT; ++i) {
+    if (motorIsConfigured(g_motors[i]) && !g_motors[i].positionKnown) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool pinsAtTarget() {
+  for (uint8_t s = 0; s < SIDE_COUNT; ++s) {
+    const Motor &motor = g_motors[DEPLOY_MOTORS[s]];
+    if (!motor.positionKnown ||
+        motor.positionInches < LOCK_PIN_EXTEND_INCHES - LOCK_PIN_TARGET_TOLERANCE_INCHES) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The lock state follows the hall positions, which stay valid until a reset. Stopping
+// or interrupting a move therefore never makes the state unknown.
+Sequence restingState() {
+  if (!allPositionsKnown()) {
+    return Sequence::Unknown;
+  }
+  if (!pinsAtTarget()) {
+    return Sequence::Idle;
+  }
+  bool preloadHome = true;
+  bool preloadOut = true;
+  for (uint8_t s = 0; s < SIDE_COUNT; ++s) {
+    const float inches = g_motors[ADJUST_MOTORS[s]].positionInches;
+    preloadHome = preloadHome && inches <= PRELOAD_RETRACTED_TOLERANCE_INCHES;
+    preloadOut = preloadOut && inches >= PRELOAD_MIN_TRAVEL_INCHES;
+  }
+  return preloadHome ? Sequence::Pinned : preloadOut ? Sequence::Locked : Sequence::Idle;
+}
+
+void cancelSequence(const char *reason) {
+  const bool wasActive = sequenceActive();
+  g_sequence = restingState();
+  g_homingToStop = false;
+  g_retractPastLimit = false;
+  if (wasActive) {
+    g_network.print("OK,SEQ_CANCELLED,");
+    g_network.println(reason);
+  }
+}
+
+// Set for the single-step retract commands (N, Y): the state to enter when that one
+// phase ends. Fault means "none": the full disengage (U) chains preload then pins.
+Sequence g_singleStepEndState = Sequence::Fault;
+
+// Retracting the lock pins under preload is damaging, so it needs positive proof the
+// preload actuators are home: known position near zero, limit switch closed, stopped.
+bool preloadFullyRetracted() {
+  for (uint8_t s = 0; s < SIDE_COUNT; ++s) {
+    const Motor &motor = g_motors[ADJUST_MOTORS[s]];
+    if (!motor.positionKnown || motor.positionInches > PRELOAD_RETRACTED_TOLERANCE_INCHES ||
+        !limitActive(motor) || motor.state != MotionState::Stop) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool startSequence(Sequence first, Sequence singleStepEnd = Sequence::Fault) {
+  if (g_limitsBypassed && first != Sequence::HomeToStop) {
+    g_network.println("ERR,LIMITS_BYPASSED (send O 0 first)");
+    return false;
+  }
+  if (sequenceActive()) {
+    g_network.println("ERR,SEQUENCE_BUSY (send X to abort)");
+    return false;
+  }
+  if (first == Sequence::UnlockDeploy && !preloadFullyRetracted()) {
+    g_network.println("ERR,PRELOAD_NOT_RETRACTED (retract the preload first)");
+    return false;
+  }
+  if (first == Sequence::LockAdjust && !pinsAtTarget()) {
+    g_network.println("ERR,NOT_PINNED (deploy the lock pins first)");
+    return false;
+  }
+  if (first == Sequence::LockDeploy && g_sequence == Sequence::Unknown) {
+    g_network.println("ERR,HOME_REQUIRED (retract preload, then retract lock pins, or SET HOME)");
+    return false;
+  }
+  for (uint8_t i = 0; i < MOTOR_COUNT; ++i) {
+    if (!prepareTarget(i)) {
+      return false;
+    }
+  }
+  g_singleStepEndState = singleStepEnd;
+  enterSequence(first);
+  return true;
+}
+
+bool groupAtRetractLimit(const uint8_t *group) {
+  for (uint8_t s = 0; s < SIDE_COUNT; ++s) {
+    if (!limitActive(g_motors[group[s]])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void failSequence(const char *reason) {
+  stopAllMotors(reason);
+  g_sequence = Sequence::Fault;
+  g_network.print("ERR,SEQUENCE_FAULT,");
+  g_network.println(reason);
+  reportSequence();
+}
+
+void serviceSequence() {
+  if (g_sequence != Sequence::HomeToStop) {
+    g_homingToStop = false;
+  }
+  if (g_sequence != Sequence::UnlockAdjust && g_sequence != Sequence::UnlockDeploy) {
+    g_retractPastLimit = false;
+  }
+  if (!sequenceActive()) {
+    return;
+  }
+
+  if ((millis() - g_sequenceStepStartMs) >= SEQUENCE_STEP_TIMEOUT_MS) {
+    stopAllMotors("sequence_timeout");
+    g_sequence = Sequence::Fault;
+    g_network.println("ERR,SEQUENCE_TIMEOUT");
+    reportSequence();
+    return;
+  }
+
+  switch (g_sequence) {
+    case Sequence::LockDeploy:
+      if (groupStopped(DEPLOY_MOTORS)) {
+        // A stall before the target means the lock pin did not reach the hole.
+        for (uint8_t s = 0; s < SIDE_COUNT; ++s) {
+          if (g_motors[DEPLOY_MOTORS[s]].positionInches < LOCK_PIN_EXTEND_INCHES - LOCK_PIN_TARGET_TOLERANCE_INCHES) {
+            failSequence("lock_pin_short_of_target");
+            return;
+          }
+        }
+        g_sequence = Sequence::Pinned;
+        reportSequence();
+      }
+      break;
+    case Sequence::LockAdjust:
+      // Preloading ends when the preload actuators stall or reach their target.
+      if (groupStopped(ADJUST_MOTORS)) {
+        for (uint8_t s = 0; s < SIDE_COUNT; ++s) {
+          if (g_motors[ADJUST_MOTORS[s]].positionInches < PRELOAD_MIN_TRAVEL_INCHES) {
+            failSequence("preload_no_motion");
+            return;
+          }
+        }
+        g_sequence = Sequence::Locked;
+        reportSequence();
+      }
+      break;
+    case Sequence::UnlockAdjust:
+      if (groupStopped(ADJUST_MOTORS)) {
+        if (!groupAtRetractLimit(ADJUST_MOTORS)) {
+          failSequence("preload_not_at_limit");
+          break;
+        }
+        finishUnlockPhase(ADJUST_MOTORS);
+        if (g_singleStepEndState != Sequence::Fault) {
+          g_sequence = restingState();
+          g_singleStepEndState = Sequence::Fault;
+          reportSequence();
+        } else {
+          enterSequence(Sequence::UnlockDeploy);
+        }
+      }
+      break;
+    case Sequence::UnlockDeploy:
+      if (groupStopped(DEPLOY_MOTORS)) {
+        if (!groupAtRetractLimit(DEPLOY_MOTORS)) {
+          failSequence("lock_pin_not_at_limit");
+          break;
+        }
+        finishUnlockPhase(DEPLOY_MOTORS);
+        g_singleStepEndState = Sequence::Fault;
+        g_sequence = Sequence::Idle;
+        reportSequence();
+      }
+      break;
+    case Sequence::HomeToStop:
+      if (groupStopped(DEPLOY_MOTORS) && groupStopped(ADJUST_MOTORS)) {
+        // Retract all never changes positions; use Set Home (W) to declare home.
+        g_homingToStop = false;
+        g_sequence = restingState();
+        reportSequence();
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+// G <motor> <inches>: move to an absolute position. J <motor> <inches>: move by a
+// signed distance (+ extend, - retract). Both need a valid (homed) position.
+void handlePositionMove(const String &line) {
+  const bool absolute = line[0] == 'G';
+  const int split = line.indexOf(' ', 2);
+  long motorId = 0;
+  char *end = nullptr;
+  float inches = 0.0f;
+  bool valid = split > 1 && parseLongToken(line.substring(1, split).trim(), motorId);
+  if (valid) {
+    const String valueText = line.substring(split + 1);
+    inches = strtof(valueText.c_str(), &end);
+    valid = end != valueText.c_str() && *end == '\0';
+  }
+  if (!valid || motorId < 1 || motorId > MOTOR_COUNT) {
+    g_network.println("ERR,Use G <motor> <inches> or J <motor> <+/-inches>");
+    return;
+  }
+  const uint8_t index = static_cast<uint8_t>(motorId - 1);
+  Motor &motor = g_motors[index];
+  if (!prepareTarget(index)) {
+    return;
+  }
+  if (sequenceActive()) {
+    g_network.println("ERR,SEQUENCE_BUSY (send X to abort)");
+    return;
+  }
+  if (!motor.positionKnown) {
+    g_network.println("ERR,POSITION_UNKNOWN (home first)");
+    return;
+  }
+
+  const float target = absolute ? inches : motor.positionInches + inches;
+  if (!g_limitsBypassed && (target < 0.0f || target > EXTEND_MAX_INCHES)) {
+    g_network.print("ERR,TARGET_OUT_OF_RANGE,target=");
+    g_network.print(target, 3);
+    g_network.print(",allowed=0..");
+    g_network.println(EXTEND_MAX_INCHES, 2);
+    return;
+  }
+
+  cancelSequence("manual_command");
+  if (fabsf(target - motor.positionInches) < POSITION_MOVE_DEADBAND_INCHES) {
+    stopMotion(index, "at_target");
+    return;
+  }
+
+  motor.targetInches = target;
+  motor.hasTarget = true;
+  const bool extend = target > motor.positionInches;
+  motor.state = extend ? MotionState::Extend : MotionState::Retract;
+  motor.hallDirection = extend ? HallDirection::Extend : HallDirection::Retract;
+  motor.lastPulseMotionMs = millis();
+  applyMotionOutputs(index);
+  g_network.print("OK,MOVE,motor=");
+  g_network.print(motorId);
+  g_network.print(",from=");
+  g_network.print(motor.positionInches, 3);
+  g_network.print(",target=");
+  g_network.println(target, 3);
+}
+
+void handleCommand(const String &rawLine) {
+  String line = rawLine;
+  line.trim();
+  line.toUpperCase();
+  if (line.length() == 0) {
+    return;
+  }
+
+  Serial.print("CMD,");
+  Serial.println(line);
+
+  if (g_debugTelemetry) {
+    g_network.print("DBG,CMD,");
+    g_network.println(line);
+  }
+
+  const char cmd = line[0];
+
+  // Position moves take decimal inches, so they bypass the integer argument parser.
+  if (cmd == 'G' || cmd == 'J') {
+    handlePositionMove(line);
+    return;
+  }
+
+  long arguments[2] = {0, 0};
+  bool argumentsValid = false;
+  const uint8_t argumentCount = parseArguments(line, arguments, 2, argumentsValid);
+  if (!argumentsValid) {
+    g_network.println("ERR,Invalid command arguments");
+    return;
+  }
+
+  uint8_t first = 0;
+  uint8_t last = MOTOR_COUNT;
+  switch (cmd) {
+    case 'E':
+    case 'R':
+    case 'X':
+    case 'B': {
+      if (argumentCount > 1) {
+        g_network.println("ERR,Command accepts at most one motor ID");
+        break;
+      }
+      cancelSequence("manual_command");
+      const bool allMotors = argumentCount == 0;
+      if (!allMotors && (arguments[0] < 1 || arguments[0] > MOTOR_COUNT)) {
+        g_network.println("ERR,MOTOR ID must be 1..4");
+        break;
+      }
+      resolveTarget(static_cast<uint8_t>(allMotors ? 0 : arguments[0] - 1), allMotors, first, last);
+      for (uint8_t i = first; i < last; ++i) {
+        if (!prepareTarget(i)) {
+          continue;
+        }
+        Motor &motor = g_motors[i];
+        motor.hasTarget = false;
+        if (cmd == 'E') {
+          motor.state = MotionState::Extend;
+          motor.hallDirection = HallDirection::Extend;
+          motor.lastPulseMotionMs = millis();
+          if (applyMotionOutputs(i)) {
+            g_network.print("OK,EXTEND,motor=");
+            g_network.println(i + 1);
+            printDebug(i, "after_extend");
+          } else {
+            g_network.print("ERR,EXTEND_FAILED,motor=");
+            g_network.println(i + 1);
+          }
+        } else if (cmd == 'R') {
+          motor.state = MotionState::Retract;
+          motor.hallDirection = HallDirection::Retract;
+          motor.lastPulseMotionMs = millis();
+          applyMotionOutputs(i);
+          g_network.print("OK,RETRACT,motor=");
+          g_network.println(i + 1);
+          printDebug(i, "after_retract");
+        } else if (cmd == 'X') {
+          motor.state = MotionState::Stop;
+          motor.hallDirection = HallDirection::Unknown;
+          applyMotionOutputs(i);
+          g_network.print("OK,STOP,motor=");
+          g_network.println(i + 1);
+          printDebug(i, "after_stop");
+        } else {
+          motor.state = MotionState::Hold;
+          motor.hallDirection = HallDirection::Unknown;
+          applyMotionOutputs(i);
+          g_network.print("OK,HOLD,motor=");
+          g_network.println(i + 1);
+          printDebug(i, "after_hold");
+        }
+      }
+      break;
+    }
+    case 'P': {
+        if (argumentCount < 1 || argumentCount > 2) {
+            g_network.println("ERR,Use P <0-255> [motor]");
+            break;
+        }
+
+        const long value = arguments[0];
+
+        if (value < 0 || value > 255) {
+            g_network.println("ERR,PWM range is 0..255");
+            break;
+        }
+
+        const bool allMotors = argumentCount == 1;
+
+        if (!allMotors &&
+            (arguments[1] < 1 || arguments[1] > MOTOR_COUNT)) {
+            g_network.println("ERR,MOTOR ID must be 1..4");
+            break;
+        }
+
+        resolveTarget(
+            static_cast<uint8_t>(
+                allMotors ? 0 : arguments[1] - 1
+            ),
+            allMotors,
+            first,
+            last
+        );
+
+        for (uint8_t i = first; i < last; ++i) {
+            if (!prepareTarget(i)) {
+                continue;
+            }
+
+            Motor &motor = g_motors[i];
+
+            motor.pwmDuty = static_cast<uint8_t>(value);
+            applyMotionOutputs(i);
+
+            g_network.print("OK,PWM,");
+            g_network.print(motor.pwmDuty);
+
+            g_network.print(",motor=");
+            g_network.println(i + 1);
+
+            printDebug(i, "after_pwm");
+        }
+
+        break;
+    }
+    case 'O':
+      if (argumentCount != 1 || (arguments[0] != 0 && arguments[0] != 1)) {
+        g_network.println("ERR,Use O <0|1>");
+        break;
+      }
+      if (arguments[0] == 1 && sequenceActive()) {
+        g_network.println("ERR,SEQUENCE_BUSY");
+        break;
+      }
+      g_limitsBypassed = arguments[0] == 1;
+      if (g_limitsBypassed) {
+        cancelSequence("limit_bypass");
+      }
+      g_network.print("OK,LIMIT_BYPASS,");
+      g_network.println(g_limitsBypassed ? 1 : 0);
+      break;
+    case 'W':
+      if (argumentCount != 0) {
+        g_network.println("ERR,Command takes no arguments");
+        break;
+      }
+      if (sequenceActive()) {
+        g_network.println("ERR,SEQUENCE_BUSY (send X to abort)");
+        break;
+      }
+      // Operator declares the assembly is at home: every position becomes 0 and valid.
+      stopAllMotors("set_home");
+      for (uint8_t i = 0; i < MOTOR_COUNT; ++i) {
+        if (motorIsConfigured(g_motors[i])) {
+          zeroHallCount(g_motors[i]);
+          g_motors[i].lastReportedPulseCount = INT32_MIN;
+        }
+      }
+      g_sequence = Sequence::Idle;
+      g_network.println("OK,SET_HOME");
+      reportSequence();
+      for (uint8_t i = 0; i < MOTOR_COUNT; ++i) {
+        publishPositionReport(i, "HALL");
+      }
+      break;
+    case 'D':
+      if (argumentCount != 1 || (arguments[0] != 0 && arguments[0] != 1)) {
+        g_network.println("ERR,Use D <0|1>");
+        break;
+      }
+      g_debugTelemetry = arguments[0] == 1;
+      g_network.print("OK,DEBUG,");
+      g_network.println(g_debugTelemetry ? 1 : 0);
+      for (uint8_t i = 0; i < MOTOR_COUNT; ++i) {
+        printDebug(i, "after_debug_toggle");
+      }
+      break;
+    case 'T':
+      if (argumentCount != 1 || arguments[0] < 0 || arguments[0] > 60000) {
+        g_network.println("ERR,T range is 0..60000 ms");
+        break;
+      }
+      g_streamEveryMs = static_cast<uint32_t>(arguments[0]);
+      g_network.print("OK,TELEMETRY_MS,");
+      g_network.println(g_streamEveryMs);
+      break;
+    case 'Z':
+    case '?': {
+      if (argumentCount > 1) {
+        g_network.println("ERR,Command accepts at most one motor ID");
+        break;
+      }
+      const bool allMotors = argumentCount == 0;
+      if (!allMotors && (arguments[0] < 1 || arguments[0] > MOTOR_COUNT)) {
+        g_network.println("ERR,MOTOR ID must be 1..4");
+        break;
+      }
+      resolveTarget(static_cast<uint8_t>(allMotors ? 0 : arguments[0] - 1), allMotors, first, last);
+      for (uint8_t i = first; i < last; ++i) {
+        if (!prepareTarget(i)) {
+          continue;
+        }
+        if (cmd == 'Z') {
+          zeroPosition(i);
+        } else {
+          printStatus(i);
+          printDebug(i, "status_request");
+        }
+      }
+      break;
+    }
+    case 'A':
+    case 'K':
+    case 'U':
+    case 'N':
+    case 'Y':
+    case 'M':
+    case 'Q':
+      if (argumentCount != 0) {
+        g_network.println("ERR,Command takes no arguments");
+        break;
+      }
+      if (cmd == 'Q') {
+        reportSequence();
+        g_network.print("SYS,uptime_ms=");
+        g_network.println(millis());
+      } else if (cmd == 'K') {
+        startSequence(Sequence::LockAdjust);
+      } else if (cmd == 'N' || cmd == 'Y') {
+        if (g_sequence == Sequence::Fault) {
+          g_sequence = restingState();
+        }
+        // The state after a single retract step is derived from positions.
+        startSequence(cmd == 'N' ? Sequence::UnlockAdjust : Sequence::UnlockDeploy, Sequence::Idle);
+      } else {
+        if (g_sequence == Sequence::Fault) {
+          g_sequence = restingState();
+        }
+        startSequence(cmd == 'A' ? Sequence::LockDeploy
+                      : cmd == 'M' ? Sequence::HomeToStop
+                                   : Sequence::UnlockAdjust);
+      }
+      break;
+    case 'H':
+      if (argumentCount != 0) {
+        g_network.println("ERR,H takes no arguments");
+        break;
+      }
+      printHelp();
+      break;
+    default:
+      g_network.println("ERR,Unknown command. Send H for help.");
+      break;
+  }
+}
+
+void pollNetworkCommands() {
+  g_network.poll();
+
+  // The bypass never outlives the operator session that enabled it.
+  bool anyClient = false;
+  for (uint8_t c = 0; c < NetworkInterface::CLIENT_COUNT; ++c) {
+    anyClient = anyClient || g_network.connected(c);
+  }
+  if (!anyClient && g_limitsBypassed) {
+    g_limitsBypassed = false;
+    stopAllMotors("bypass_disconnect");
+  }
+
+  for (uint8_t clientIndex = 0; clientIndex < NetworkInterface::CLIENT_COUNT; ++clientIndex) {
+    if (!g_network.connected(clientIndex)) {
+      g_clientWelcomed[clientIndex] = false;
+      g_networkLines[clientIndex] = "";
+      continue;
+    }
+
+    if (!g_clientWelcomed[clientIndex]) {
+      g_network.setOutputClient(clientIndex);
+      g_network.println("VNH7070AS Teensy Ethernet Controller Ready");
+      printHelp();
+      for (uint8_t i = 0; i < MOTOR_COUNT; ++i) {
+        printStatus(i);
+      }
+      for (uint8_t i = 0; i < MOTOR_COUNT; ++i) {
+        printDebug(i, "boot_ready");
+      }
+      g_network.setOutputClient(-1);
+      g_clientWelcomed[clientIndex] = true;
+    }
+
+    while (g_network.available(clientIndex) > 0) {
+      const char c = static_cast<char>(g_network.read(clientIndex));
+      if (c == '\n' || c == '\r') {
+        if (g_networkLines[clientIndex].length() > 0) {
+          g_network.setOutputClient(clientIndex);
+          handleCommand(g_networkLines[clientIndex]);
+          g_network.setOutputClient(-1);
+          g_networkLines[clientIndex] = "";
+        }
+      } else {
+        g_networkLines[clientIndex] += c;
+        if (g_networkLines[clientIndex].length() > 64) {
+          g_networkLines[clientIndex].remove(0, g_networkLines[clientIndex].length() - 64);
+        }
+      }
+    }
+  }
+}
+
+void attachHallInterrupts(uint8_t motorIndex, void (*interruptHandler)()) {
+  Motor &motor = g_motors[motorIndex];
+  const bool initialSignal1 = digitalRead(motor.pins.hallSignal1);
+  const bool initialSignal2 = digitalRead(motor.pins.hallSignal2);
+  noInterrupts();
+  motor.lastHallState = encodeHallState(initialSignal1, initialSignal2);
+  motor.hallSteps = 0;
+  motor.hallTransitionCount = 0;
+  motor.hallErrorCount = 0;
+  interrupts();
+  attachInterrupt(digitalPinToInterrupt(motor.pins.hallSignal1), interruptHandler, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(motor.pins.hallSignal2), interruptHandler, CHANGE);
+  // Keep hall edges ahead of Ethernet/USB interrupts (default priority is 128).
+  NVIC_SET_PRIORITY(IRQ_GPIO6789, 16);
+  NVIC_SET_PRIORITY(IRQ_GPIO1_0_15, 16);
+  NVIC_SET_PRIORITY(IRQ_GPIO1_16_31, 16);
+  NVIC_SET_PRIORITY(IRQ_GPIO2_0_15, 16);
+  NVIC_SET_PRIORITY(IRQ_GPIO2_16_31, 16);
+  NVIC_SET_PRIORITY(IRQ_GPIO3_0_15, 16);
+  NVIC_SET_PRIORITY(IRQ_GPIO3_16_31, 16);
+  NVIC_SET_PRIORITY(IRQ_GPIO4_0_15, 16);
+  NVIC_SET_PRIORITY(IRQ_GPIO4_16_31, 16);
+}
+
+}  // namespace
+
+void setup() {
+  Serial.begin(115200);
+  analogWriteResolution(8);
+  analogReadResolution(12);
+
+  for (uint8_t i = 0; i < MOTOR_COUNT; ++i) {
+    Motor &motor = g_motors[i];
+    if (!motorIsConfigured(motor)) {
+      continue;
+    }
+
+    pinMode(motor.pins.sel0, OUTPUT);
+    pinMode(motor.pins.ina, OUTPUT);
+    pinMode(motor.pins.inb, OUTPUT);
+    pinMode(motor.pins.pwm, OUTPUT);
+    pinMode(motor.pins.currentSense, INPUT);
+    pinMode(motor.pins.hallSignal1, INPUT_PULLUP);
+    pinMode(motor.pins.hallSignal2, INPUT_PULLUP);
+    pinMode(motor.pins.limitSwitch, INPUT_PULLDOWN);
+    motor.state = MotionState::Stop;
+    applyMotionOutputs(i);
+    motor.lastPulseMotionMs = millis();
+    refreshPositionFromHall(motor);
+  }
+
+  if (motorIsConfigured(g_motors[0])) {
+    attachHallInterrupts(0, onHallChange0);
+  }
+  if (motorIsConfigured(g_motors[1])) {
+    attachHallInterrupts(1, onHallChange1);
+  }
+  if (motorIsConfigured(g_motors[2])) {
+    attachHallInterrupts(2, onHallChange2);
+  }
+  if (motorIsConfigured(g_motors[3])) {
+    attachHallInterrupts(3, onHallChange3);
+  }
+
+  // Powered up sitting on the retract limits: position is known without moving.
+  bool allRetracted = true;
+  for (uint8_t i = 0; i < MOTOR_COUNT; ++i) {
+    if (motorIsConfigured(g_motors[i]) && limitActive(g_motors[i])) {
+      referenceAtRetractLimit(g_motors[i]);
+    } else {
+      allRetracted = false;
+    }
+  }
+  // All four switches closed is a physical confirmation of the retracted state.
+  if (allRetracted) {
+    g_sequence = Sequence::Idle;
+  }
+
+  g_network.begin();
+}
+
+void loop() {
+  pollNetworkCommands();
+
+  for (uint8_t i = 0; i < MOTOR_COUNT; ++i) {
+    if (!motorIsConfigured(g_motors[i])) {
+        continue;
+    }
+
+    serviceCurrentSense(g_motors[i]);
+  }
+
+  for (uint8_t i = 0; i < MOTOR_COUNT; ++i) {
+    if (!motorIsConfigured(g_motors[i])) {
+      continue;
+    }
+    if (serviceHallSensorUpdates(i)) {
+      publishPositionReport(i, "HALL");
+    }
+  }
+
+  const uint32_t now = millis();
+  for (uint8_t i = 0; i < MOTOR_COUNT; ++i) {
+    Motor &motor = g_motors[i];
+    if (!motorIsConfigured(motor)) {
+      continue;
+    }
+
+    if (motor.state == MotionState::Stop) {
+      motor.csPeakRaw = 0;
+      motor.wasMoving = false;
+    } else {
+      if (!motor.wasMoving) {
+        motor.wasMoving = true;
+        motor.moveStartMs = now;
+      }
+      motor.csPeakRaw = max(motor.csPeakRaw, motor.csAverageRaw);
+    }
+
+    if (limitActive(motor)) {
+      // While the position is unknown the switch sets the reference (not during a
+      // disengage, which tracks hall feedback until the phase ends). Otherwise a
+      // disagreement is reported, never silently zeroed.
+      if (!g_limitsBypassed && !unlockSequenceActive() && !motor.positionKnown) {
+        referenceAtRetractLimit(motor);
+      } else if (!unlockSequenceActive() && motor.positionKnown && motor.state != MotionState::Extend && !motor.limitMismatchWarned &&
+                 fabsf(motor.positionInches) > LIMIT_REFERENCE_WINDOW_INCHES) {
+        motor.limitMismatchWarned = true;
+        g_network.print("WARN,LIMIT_MISMATCH,motor=");
+        g_network.print(i + 1);
+        g_network.print(",inches=");
+        g_network.println(motor.positionInches, 4);
+      }
+    } else {
+      motor.limitMismatchWarned = false;
+    }
+
+    if (motor.hasTarget) {
+      const bool reached =
+          (motor.state == MotionState::Extend && motor.positionInches >= motor.targetInches) ||
+          (motor.state == MotionState::Retract && motor.positionInches <= motor.targetInches);
+      if (reached) {
+        stopMotion(i, "target_reached");
+        continue;
+      }
+    }
+
+    if (motor.state == MotionState::Retract) {
+      if (limitActive(motor) && !limitsIgnored()) {
+        g_network.print("MCU INFO: Retract limit reached; stopping motor ");
+        g_network.println(i + 1);
+        stopMotion(i, "limit_switch");
+      } else if ((now - motor.lastPulseMotionMs) >= RETRACT_NO_PULSE_TIMEOUT_MS) {
+        if (g_homingToStop) {
+          // Hard stop reached: stop this motor; positions are left untouched.
+          reportStall(i, "retract_all", now);
+          stopMotion(i, "home_stall");
+        } else {
+          reportStall(i, "retract", now);
+          if (!g_limitsBypassed && !limitActive(motor)) {
+            g_network.print("ERR,RETRACT_STALL_NO_LIMIT,motor=");
+            g_network.println(i + 1);
+          }
+          stopMotion(i, "retract_stall");
+        }
+      }
+    }
+
+    if (motor.state == MotionState::Extend) {
+      // Sequence moves stop at their own travel targets instead of the full stroke.
+      const bool pinTravel = g_sequence == Sequence::LockDeploy && (i == DEPLOY_MOTORS[0] || i == DEPLOY_MOTORS[1]);
+      const bool preloadTravel = g_sequence == Sequence::LockAdjust && (i == ADJUST_MOTORS[0] || i == ADJUST_MOTORS[1]);
+      const float extendLimit = pinTravel ? LOCK_PIN_EXTEND_INCHES
+                                          : preloadTravel ? PRELOAD_EXTEND_INCHES : EXTEND_MAX_INCHES;
+      if (motor.positionKnown && motor.positionInches >= extendLimit &&
+          !g_limitsBypassed) {
+        stopMotion(i, "extend_travel_reached");
+      } else if ((now - motor.lastPulseMotionMs) >= EXTEND_STALL_TIMEOUT_MS) {
+        reportStall(i, "extend", now);
+        stopMotion(i, "extend_stall");
+      }
+    }
+  }
+
+  static uint32_t lastDiagMs = 0;
+  static uint32_t maxLoopUs = 0;
+  static uint32_t lastLoopUs = micros();
+  const uint32_t loopNowUs = micros();
+  maxLoopUs = max(maxLoopUs, loopNowUs - lastLoopUs);
+  lastLoopUs = loopNowUs;
+  if (g_debugTelemetry && (now - lastDiagMs) >= 100) {
+    lastDiagMs = now;
+    for (uint8_t i = 0; i < MOTOR_COUNT; ++i) {
+      const Motor &m = g_motors[i];
+      if (m.state == MotionState::Stop) {
+        continue;
+      }
+      Serial.print("DIAG,motor=");
+      Serial.print(i + 1);
+      Serial.print(",steps=");
+      Serial.print(m.hallPulseCount);
+      Serial.print(",idle_ms=");
+      Serial.print(now - m.lastPulseMotionMs);
+      Serial.print(",sig=");
+      Serial.print(m.lastHallState);
+      Serial.print(",edges=");
+      Serial.print(m.hallTransitionCount);
+      Serial.print(",errs=");
+      Serial.print(m.hallErrorCount);
+      Serial.print(",cs_raw=");
+      Serial.print(m.csAverageRaw);
+      Serial.print(",pwm=");
+      Serial.print(m.pwmDuty);
+      Serial.print(",max_loop_us=");
+      Serial.println(maxLoopUs);
+    }
+    maxLoopUs = 0;
+  }
+
+  serviceSequence();
+
+  if (g_streamEveryMs > 0 && (now - g_lastStreamMs) >= g_streamEveryMs) {
+    g_lastStreamMs = now;
+    for (uint8_t i = 0; i < MOTOR_COUNT; ++i) {
+      printStatus(i);
+    }
+  }
+
+  if ((now - g_lastDebugMs) >= DEBUG_EVERY_MS) {
+    g_lastDebugMs = now;
+    for (uint8_t i = 0; i < MOTOR_COUNT; ++i) {
+      printDebug(i, "heartbeat");
+    }
+  }
+}
